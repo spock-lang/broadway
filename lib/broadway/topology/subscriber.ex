@@ -110,6 +110,10 @@ defmodule Broadway.Topology.Subscriber do
     end
   end
 
+  def handle_info({:resubscribe, _process_name}, %{resubscribe: :never} = state) do
+    {:noreply, [], state}
+  end
+
   def handle_info({:resubscribe, process_name}, state) do
     subscribe(process_name, state)
     {:noreply, [], state}
