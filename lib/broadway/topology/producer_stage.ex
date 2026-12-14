@@ -299,46 +299,56 @@ defmodule Broadway.Topology.ProducerStage do
     end
   end
 
-  defp rate_limit_and_buffer_messages(%{rate_limiting: %{state: :closed}} = state) do
-    {state, []}
+  defp rate_limit_and_buffer_messages(state) do
+    rate_limit_and_buffer_messages(state, [])
   end
 
-  defp rate_limit_and_buffer_messages(%{rate_limiting: rate_limiting} = state) do
+  defp rate_limit_and_buffer_messages(%{rate_limiting: %{state: :closed}} = state, acc) do
+    {state, acc}
+  end
+
+  defp rate_limit_and_buffer_messages(%{rate_limiting: rate_limiting} = state, acc) do
     %{message_buffer: buffer, rate_limiter: rate_limiter, draining?: draining?} = rate_limiting
 
-    {rate_limiting, messages_to_emit} =
-      case RateLimiter.get_currently_allowed(rate_limiter) do
-        # No point in trying to emit messages if no messages are allowed. In that case,
-        # we close the rate limiting and don't emit anything.
-        allowed when allowed <= 0 ->
-          {%{rate_limiting | state: :closed}, []}
+    case RateLimiter.get_currently_allowed(rate_limiter) do
+      # No point in trying to emit messages if no messages are allowed. In that case,
+      # we close the rate limiting and don't emit anything.
+      allowed when allowed <= 0 ->
+        {%{state | rate_limiting: %{rate_limiting | state: :closed}}, acc}
 
-        allowed ->
-          {allowed_left, probably_emittable, buffer} = dequeue_many(buffer, allowed, [])
+      allowed ->
+        {allowed_left, probably_emittable, buffer} = dequeue_many(buffer, allowed, [])
 
-          {rate_limiting_state, messages_to_emit, messages_to_buffer} =
-            rate_limit_messages(
-              rate_limiter,
-              probably_emittable,
-              _probably_emittable_count = allowed - allowed_left
-            )
+        {rate_limiting_state, messages_to_emit, messages_to_buffer} =
+          rate_limit_messages(
+            rate_limiter,
+            probably_emittable,
+            _probably_emittable_count = allowed - allowed_left
+          )
 
-          new_buffer = enqueue_batch_r(buffer, messages_to_buffer)
+        new_buffer = enqueue_batch_r(buffer, messages_to_buffer)
 
-          rate_limiting = %{
-            rate_limiting
-            | message_buffer: new_buffer,
-              state: rate_limiting_state
-          }
+        rate_limiting = %{
+          rate_limiting
+          | message_buffer: new_buffer,
+            state: rate_limiting_state
+        }
 
-          if draining? and :queue.is_empty(new_buffer) do
+        state = %{state | rate_limiting: rate_limiting}
+        acc = acc ++ messages_to_emit
+
+        cond do
+          rate_limiting_state == :open and not :queue.is_empty(new_buffer) ->
+            rate_limit_and_buffer_messages(state, acc)
+
+          draining? and :queue.is_empty(new_buffer) ->
             cancel_consumers(state)
-          end
+            {state, acc}
 
-          {rate_limiting, messages_to_emit}
-      end
-
-    {%{state | rate_limiting: rate_limiting}, messages_to_emit}
+          true ->
+            {state, acc}
+        end
+    end
   end
 
   defp reverse_split_demand(rest, 0, acc) do
